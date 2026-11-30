@@ -1,6 +1,8 @@
 export type Role = "admin" | "ops" | "business" | "auditor";
 export type Scope = "*" | string[];
+export const API_TOKEN_OWNER_ROLE = Symbol("apiTokenOwnerRole");
 export interface User {
+  [API_TOKEN_OWNER_ROLE]?: Role;
   api_token_id?: string;
   must_change_password?: boolean;
   id: string;

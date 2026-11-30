@@ -14,7 +14,7 @@ import {
   skillArchive,
 } from "./public-api.js";
 import type { Store } from "./store.js";
-import type { Scope, User } from "./types.js";
+import { API_TOKEN_OWNER_ROLE, type Scope, type User } from "./types.js";
 import {
   canonical,
   fail,
@@ -96,7 +96,8 @@ export class ApiTokens {
     );
     return {
       ...user,
-      // Tokens never inherit admin bypasses. All decisions use effective capabilities.
+      [API_TOKEN_OWNER_ROLE]: user.role,
+      // The token's own role remains restricted to its effective capabilities.
       role: permissions.some((p) =>
         [
           "tasks.execute",

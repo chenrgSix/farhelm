@@ -1365,6 +1365,95 @@ test("default authorization controls ordinary connections and revokes sessions; 
   }
 });
 
+test("an API token uses its owner's current ordinary connection access within the token's device scope", async () => {
+  const f = await fixture();
+  try {
+    const user = f.store.seedUser({
+      username: "terminal-admin",
+      password: "terminal-test-password1",
+      role: "admin",
+      deviceScope: ["device"],
+    });
+    new AccountAuthorizations(f.store.db).ensureDefault("device");
+    f.store.db
+      .prepare(
+        "DELETE FROM account_authorizations WHERE device_id=? AND account_id IS NULL",
+      )
+      .run("device");
+    const auth = await f.login(user.username);
+    assert.equal((await f.create(auth)).status, 200);
+    const grant = await f.api(
+      "POST",
+      "/api/v1/api-tokens",
+      {
+        v: 1,
+        name: "Ordinary terminal",
+        permissions: ["terminal.connect"],
+        device_scope: ["device"],
+        expires_at: Date.now() + 60000,
+      },
+      auth,
+    );
+    assert.equal(grant.status, 200, JSON.stringify(grant.body));
+    const secret = grant.body.secret;
+    const created = await f.create(secret);
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const outside = await f.api(
+      "POST",
+      "/api/v1/terminal-sessions",
+      { v: 1, device_id: "outside-token-scope", cols: 80, rows: 24 },
+      secret,
+    );
+    assert.equal(outside.body.error, "DEVICE_SCOPE_DENIED");
+    const settings = await f.api("GET", "/api/v1/settings", undefined, secret);
+    assert.equal(settings.body.error, "API_TOKEN_ENDPOINT_DENIED");
+
+    const browser = await f.attach(created.body);
+    const opening = await f.agent.wait("terminal.open");
+    assert.equal(opening.session_id, created.body.session_id);
+    assert.equal(opening.allow_sudo, false);
+    f.agent.send("terminal.opened", { session_id: opening.session_id });
+    assert.equal((await browser.wait("terminal.ready")).sudo_allowed, false);
+
+    const role = await f.api(
+      "POST",
+      "/api/v1/roles",
+      {
+        v: 1,
+        name: "Terminal operator",
+        description: "",
+        permissions: ["devices.read", "terminal.connect"],
+      },
+      f.admin,
+    );
+    assert.equal(role.status, 200, JSON.stringify(role.body));
+    const changed = await f.api(
+      "PUT",
+      `/api/v1/users/${user.id}`,
+      {
+        v: 1,
+        revision: 0,
+        username: user.username,
+        enabled: true,
+        role_ids: [role.body.role.id],
+        group_ids: [],
+        device_scope: ["device"],
+      },
+      f.admin,
+    );
+    assert.equal(changed.status, 200, JSON.stringify(changed.body));
+    assert.equal(
+      (await browser.wait("terminal.closed")).reason,
+      "AUTHORIZATION_EXPIRED",
+    );
+    const denied = await f.create(secret);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.error, "TARGET_ACCOUNT_DENIED");
+  } finally {
+    await f.close();
+  }
+});
+
 test("ordinary grants are idempotent and revoke active sessions and unused tickets without accepting archived IDs", async () => {
   const f = await fixture();
   try {

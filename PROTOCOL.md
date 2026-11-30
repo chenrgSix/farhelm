@@ -11,7 +11,7 @@ All HTTPS/WSS; timestamps Unix milliseconds integers. JSON UTF-8, snake_case. Al
 
 ## Interactive terminal
 
-- `POST /api/v1/terminal-sessions {v:1,device_id,cols:20..500,rows:5..200}`：admin/范围内 ops；Agent 设备需在线且声明终端能力，SSH 设备按已保存配置发起连接。返回 `{v:1,session_id,ticket,expires_at}`。票据 30 秒有效、单次使用，服务端绑定真实平台用户和登录会话。
+- `POST /api/v1/terminal-sessions {v:1,device_id,cols:20..500,rows:5..200}`：用户需拥有 `terminal.connect` 和该设备的普通连接授权。使用 API Token 时同时检查 Token 的权限与设备范围。Agent 设备需在线且声明终端能力，SSH 设备按已保存配置发起连接。返回 `{v:1,session_id,ticket,expires_at}`。票据 30 秒有效、单次使用，服务端绑定平台用户和签发它的登录会话或 API Token。
 - 浏览器同源 `WSS /api/v1/terminal/ws`，无 query，检查 Origin；首帧 `terminal.attach {session_id,ticket}`。就绪后接收 `terminal.ready {}`；输入 `terminal.input {data:base64}`，缩放 `terminal.resize {cols,rows}`，退出 `terminal.close {}`；输出 `terminal.output {data:base64}`，关闭 `terminal.closed {reason,audit_complete}`。不记录原始输入。
 - 服务端通过 Agent 控制 WSS 发 `terminal.open {session_id,cols,rows}`、`terminal.input {session_id,data}`、`terminal.resize {session_id,cols,rows}`、`terminal.close {session_id}`；Agent 回复 `terminal.opened {session_id}`、`terminal.output {session_id,seq,data}`、`terminal.closed {session_id,reason}`。输出 seq 从 1 连续递增，服务端事务提交录制后才转发并返回 `terminal.ack {session_id,seq}`；Agent 等待 ACK 后读下一块。序列缺口、写盘失败和超限关闭会话，不重放输入。
 - `GET /api/v1/terminal-sessions` 返回最多 500 个范围内会话；`GET /api/v1/terminal-sessions/:id/recording?after=0` 返回会话和最多 128 条带 seq/at/kind/data 的事件、next 游标；查看/导出必须有设备查看范围。`POST /:id/export {v:1}` 记录导出审计；`POST /:id/close {v:1}` 仅管理员或原会话所有者。重启时未结束会话标记 INTERRUPTED；无自动恢复。

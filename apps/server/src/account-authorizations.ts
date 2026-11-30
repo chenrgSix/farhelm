@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { User, Scope } from "./types.js";
+import { API_TOKEN_OWNER_ROLE, type User, type Scope } from "./types.js";
 export interface AccountAuthorization {
   id: string;
   device_id: string;
@@ -112,6 +112,7 @@ export class AccountAuthorizations {
     if (accountId === null) this.ensureDefault(deviceId);
     return (
       user.role === "admin" ||
+      (accountId === null && user[API_TOKEN_OWNER_ROLE] === "admin") ||
       this.matches(user, deviceId, accountId).length > 0
     );
   }
