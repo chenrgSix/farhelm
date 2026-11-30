@@ -8,10 +8,10 @@
 
 支持使用 systemd 的现代 glibc Linux，x86_64 / ARM64，建议 Debian 12+ / Ubuntu 22.04+。安装器自动准备必要命令、下载并校验 Node.js 24.21.0，使用普通 `farhelm` 用户构建前后端，配置 systemd 并执行健康检查。需要下载 GitHub 源码、Node.js 和 npm 依赖；不修改系统默认 Node，不需要预先安装 npm 或 Rust。
 
-当前 GitHub 仓库公开。复制下面的一条命令安装 v0.2.22，将 IP 改成自己的；命令已带 `--web-http`，直接启用 HTTP 网页和 HTTPS Agent：
+当前 GitHub 仓库公开。复制下面的一条命令安装 v0.2.23，将 IP 改成自己的；命令已带 `--web-http`，直接启用 HTTP 网页和 HTTPS Agent：
 
 ```bash
-( installer="$(mktemp)" && trap 'rm -f "$installer"' EXIT && curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/chenrgSix/farhelm/v0.2.22/install.sh -o "$installer" && bash "$installer" --ref v0.2.22 --host 10.10.0.10 --web-http )
+( installer="$(mktemp)" && trap 'rm -f "$installer"' EXIT && curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/chenrgSix/farhelm/v0.2.23/install.sh -o "$installer" && bash "$installer" --ref v0.2.23 --host 10.10.0.10 --web-http )
 ```
 
 不加 `--web-http` 时网页默认 HTTPS。私有仓库部署仍可先执行 `gh auth login`，通过 GitHub CLI 下载对应版本安装脚本。脚本在提权前读取当前用户的 gh 凭据，通过临时 0600 文件传给安装过程；不把访问令牌放进命令参数、服务配置或日志。也支持 `GH_TOKEN` / `GITHUB_TOKEN` / `--token-file`。私有仓库不支持匿名 curl 安装；不会为部署而修改仓库可见性。
@@ -159,6 +159,8 @@ FLEET_WEB_PROTOCOL=http
 2026-10-17 在 ARM64 Linux 容器实际验证：原生 systemd 安装和重启自启、Compose HTTPS / HTTP 首次启动和重建、网页静态资源及登录、真实 sshd 的网页终端与 SSH 网关录制、CA / SSH 主机密钥 / 管理员 / 设备 / 历史录制保留，以及发布版 Agent 的 HTTPS 信任和 PTY 录制。x86_64 安装路径已实现，未进行本次 x86_64 系统级验收；公网 CA 正式签发仍需在实际域名或公网 IP 环境验证。
 
 ## 已有部署迁移
+
+升级平台到 v0.2.23 后，已有 Token 按所属账号当前的普通连接授权和 Token 的权限、设备范围检查。任务回执独立重试及命令启动失败日志需要将相关 Agent 升级到 v0.2.23。
 
 已运行 v0.2.21 的平台可直接将目标设备的 Agent 升到 v0.2.22，修复任务产物上传受限时的控制连接断开。要在「API Token」页面下载新版 Farhelm API Skill，将平台升到 v0.2.22。
 
