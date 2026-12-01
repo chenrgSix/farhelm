@@ -2391,11 +2391,6 @@ export async function buildServer(config: ServerConfig) {
         integer(payload.started_at, 0, Number.MAX_SAFE_INTEGER);
       integer(payload.finished_at, 0, Number.MAX_SAFE_INTEGER);
       if (
-        payload.started_at !== null &&
-        payload.finished_at < payload.started_at
-      )
-        fail(400, "INVALID_EVENT_TIME");
-      if (
         !["process_group", "unconfirmed", "not_started"].includes(
           payload.cleanup,
         )
@@ -2472,6 +2467,11 @@ export async function buildServer(config: ServerConfig) {
       if (event.kind === "finished") {
         const p = event.payload;
         const task = JSON.parse(row.task_json) as Task;
+        // Older Agents may have persisted a result across a wall-clock step.
+        // Preserve the original event for identity checks and correct its projection.
+        const startedAt = p.started_at as number | null;
+        if (startedAt !== null && (p.finished_at as number) < startedAt)
+          resultPayload = { ...p, finished_at: startedAt };
         if (previousStatus === "RUNNING" && p.cleanup === "not_started") {
           // The Agent persists the start attempt before spawning the process.
           if (
@@ -2485,7 +2485,7 @@ export async function buildServer(config: ServerConfig) {
           )
             fail(409, "STARTED_CLEANUP_CONFLICT");
           // Keep the original event for replay and report no process start.
-          resultPayload = { ...p, started_at: null };
+          resultPayload = { ...resultPayload, started_at: null };
         }
         if (previousStatus === "ACCEPTED" && p.started_at !== null)
           fail(409, "START_TIME_WITHOUT_EVENT");

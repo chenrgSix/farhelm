@@ -24,6 +24,8 @@ Agent task event envelope type task.event body: {event_id,task_id,seq:integer,ki
 
 The server checks `expires_at` against its clock before sending or replaying `task.assign`. It records possible delivery before sending. A task that reaches the deadline before any dispatch attempt becomes `EXPIRED`. If an assignment might have reached the Agent and the server has no acceptance receipt, the server records `UNKNOWN` with `TASK_DISPATCH_UNCONFIRMED`. Authenticated, contiguous receipts and required artifacts can still settle that uncertainty without dispatching the task again. The Agent also checks the deadline on its local execution queue.
 
+If a wall-clock adjustment moves a task's finish time before its start, the Agent stores a finish time at least as large as the start time. For older Agent receipts, the server applies the same lower bound to the reported result while storing the original event for deduplication and re-ACK.
+
 ## Output
 PUT /api/agent/tasks/:task_id/artifacts/:sha256 Authorization device token, content-type application/octet-stream, raw bytes; task-bound device identity check; max 1 MiB/object, task max_output_bytes governs combined streams; verifies hash, fsync temporary, rename, fsync directory then DB index -> {sha256,size}. Server artifact IDs content hash plus task owner; API GET /api/v1/tasks/:task_id/output/:stream returns raw bytes after user auth only and writes view audit. Metadata GET task includes result references.
 

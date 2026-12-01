@@ -335,7 +335,7 @@ test("durable Ed25519 enrollment, scoped RBAC, HTTPS objects, WSS ACK/replay and
       stdout: outRef,
       stderr: errRef,
       started_at: started.at,
-      finished_at: Date.now(),
+      finished_at: started.at - 1,
       cleanup: "process_group",
     });
     client.send("task.event", finished);
@@ -366,7 +366,17 @@ test("durable Ed25519 enrollment, scoped RBAC, HTTPS objects, WSS ACK/replay and
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(s.store.task(task.task_id).status, "SUCCEEDED");
     client.send("task.event", finished);
-    await client.wait("event.ack");
+    assert.equal((await client.wait("event.ack")).event_id, finished.event_id);
+    assert.equal(
+      JSON.parse(s.store.task(task.task_id).result_json).finished_at,
+      started.at,
+    );
+    assert.equal(
+      s.store.db
+        .prepare("SELECT event_json FROM events WHERE event_id=?")
+        .get(finished.event_id)?.event_json,
+      canonical(finished),
+    );
     assert.equal(
       (
         s.store.db

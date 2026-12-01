@@ -286,7 +286,17 @@ impl Journal {
         );
         Ok(())
     }
-    pub fn finish(&self, id: &str, payload: Value) -> Result<()> {
+    pub fn finish(&self, id: &str, mut payload: Value) -> Result<()> {
+        // Wall time can step backwards while a task runs or across a restart.
+        // Normalize before writing both the result and the immutable outbox event.
+        if let Some(started_at) = payload["started_at"].as_i64() {
+            if payload["finished_at"]
+                .as_i64()
+                .is_some_and(|finished_at| finished_at < started_at)
+            {
+                payload["finished_at"] = json!(started_at);
+            }
+        }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         let status = payload
@@ -451,5 +461,32 @@ mod tests {
             j.ack(&e.event_id, &e.task_id, e.seq).unwrap();
         }
         assert_eq!(j.status(&t.task_id), "UNKNOWN");
+    }
+
+    #[test]
+    fn finish_remains_replayable_when_wall_clock_steps_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let journal = Journal::open(&path).unwrap();
+        let task = crate::protocol::test_task();
+        journal.accept(&task).unwrap();
+        let started_at = journal
+            .start(&task.task_id, Path::new("/stdout"), Path::new("/stderr"))
+            .unwrap();
+        journal
+            .finish(
+                &task.task_id,
+                json!({"status":"UNKNOWN","started_at":started_at,"finished_at":started_at-1}),
+            )
+            .unwrap();
+        for seq in 1..=2 {
+            let event = journal.next_outbox(|_| true).unwrap().unwrap();
+            assert!(journal.ack(&event.event_id, &task.task_id, seq).unwrap());
+        }
+        drop(journal);
+        let journal = Journal::open(&path).unwrap();
+        let event = journal.next_outbox(|_| true).unwrap().unwrap();
+        assert_eq!(event.seq, 3);
+        assert_eq!(event.payload["finished_at"], started_at);
     }
 }
