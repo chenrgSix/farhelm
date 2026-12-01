@@ -1828,6 +1828,27 @@ export async function buildServer(config: ServerConfig) {
       allowRoot: boolean;
     }
   >();
+  const sshScriptResults = new Map<
+    string,
+    { write(): void; retrying: boolean }
+  >();
+  function persistSshScriptResult(
+    id: string,
+    result: { write(): void; retrying: boolean },
+  ) {
+    try {
+      result.write();
+      sshScriptResults.delete(id);
+    } catch (error) {
+      if (!result.retrying) {
+        app.log.error(
+          { taskId: id, error: String(error) },
+          "Will retry persisting SSH script result",
+        );
+        result.retrying = true;
+      }
+    }
+  }
   function scriptActor(
     actorId: string,
     script: Pick<DeviceScript, "id" | "revision" | "device_id">,
@@ -1842,19 +1863,25 @@ export async function buildServer(config: ServerConfig) {
     authorizeScriptRun(user, script);
     return user;
   }
+  type SshScriptOutcome = {
+    status: "SUCCEEDED" | "FAILED" | "CANCELLED" | "UNKNOWN";
+    reason: string | null;
+    code: number | null;
+    started: number | null;
+    stdout?: Buffer;
+    stderr?: Buffer;
+  };
   function finishScript(
     taskId: string,
-    status: string,
-    reason: string | null,
-    code: number | null,
-    started: number | null,
-    stdout: Buffer = Buffer.alloc(0),
-    stderr: Buffer = Buffer.alloc(0),
+    outcome: SshScriptOutcome,
+    finishedAt: number,
   ) {
+    const { status, reason, code, started } = outcome;
     const row = store.task(taskId);
+    if (row.status !== "RUNNING") return;
     store.transaction(() => {
-      const output = (data: Buffer) => {
-        if (code === null && !data.length) return null;
+      const output = (data: Buffer = Buffer.alloc(0)) => {
+        if (code === null && data.length === 0) return null;
         const sha256 = hash(data);
         if (
           !db
@@ -1869,14 +1896,14 @@ export async function buildServer(config: ServerConfig) {
         reason,
         exit_code: code,
         started_at: started,
-        finished_at: Date.now(),
+        finished_at: finishedAt,
         audit_complete: status !== "UNKNOWN",
         cleanup:
           started !== null || status === "UNKNOWN"
             ? "unconfirmed"
             : "not_started",
-        stdout: output(stdout),
-        stderr: output(stderr),
+        stdout: output(outcome.stdout),
+        stderr: output(outcome.stderr),
       };
       db.prepare(
         "UPDATE tasks SET status=?,result_json=?,updated_at=? WHERE id=?",
@@ -1895,16 +1922,20 @@ export async function buildServer(config: ServerConfig) {
     .all())
     finishScript(
       String(row.id),
-      "UNKNOWN",
-      "SSH_SERVER_RESTARTED",
-      null,
-      row.started_at === null ? null : Number(row.started_at),
+      {
+        status: "UNKNOWN",
+        reason: "SSH_SERVER_RESTARTED",
+        code: null,
+        started: row.started_at === null ? null : Number(row.started_at),
+      },
+      Date.now(),
     );
   function launchSsh(task: Task, script: DeviceScript, allowRoot: boolean) {
     const controller = new AbortController();
     const io = script.interactive ? new SshScriptIo() : undefined;
+    const context = auditContext.getStore() ?? { source: "system" as const };
     let started: number | null = null;
-    const done = (async () => {
+    const execute = async (): Promise<SshScriptOutcome> => {
       try {
         const result = await deviceConnections.runScript(
           task.device_id,
@@ -1931,39 +1962,43 @@ export async function buildServer(config: ServerConfig) {
           },
           io,
         );
-        finishScript(
-          task.task_id,
-          result.code === 0 ? "SUCCEEDED" : "FAILED",
-          result.code === 0 ? null : "NONZERO_EXIT",
-          result.code,
+        return {
+          status: result.code === 0 ? "SUCCEEDED" : "FAILED",
+          reason: result.code === 0 ? null : "NONZERO_EXIT",
+          code: result.code,
           started,
-          result.stdout,
-          result.stderr,
-        );
+          stdout: result.stdout,
+          stderr: result.stderr,
+        };
       } catch (error) {
-        const reason =
-          error instanceof Error ? error.message : "SSH_SCRIPT_FAILED";
-        finishScript(
-          task.task_id,
-          started !== null
-            ? "UNKNOWN"
-            : controller.signal.aborted
-              ? "CANCELLED"
-              : "FAILED",
-          reason,
-          null,
+        return {
+          status:
+            started !== null
+              ? "UNKNOWN"
+              : controller.signal.aborted
+                ? "CANCELLED"
+                : "FAILED",
+          reason: error instanceof Error ? error.message : "SSH_SCRIPT_FAILED",
+          code: null,
           started,
-          io?.captured("stdout"),
-          io?.captured("stderr"),
-        );
+          stdout: io?.captured("stdout"),
+          stderr: io?.captured("stderr"),
+        };
       }
-    })()
-      .catch((error) =>
-        app.log.error(
-          { error: String(error) },
-          "Could not finalize SSH script task",
-        ),
-      )
+    };
+    const done = execute()
+      .then((outcome) => {
+        const finishedAt = Date.now();
+        const result = {
+          write: () =>
+            auditContext.run(context, () =>
+              finishScript(task.task_id, outcome, finishedAt),
+            ),
+          retrying: false,
+        };
+        sshScriptResults.set(task.task_id, result);
+        persistSshScriptResult(task.task_id, result);
+      })
       .finally(() => sshScriptRuns.delete(task.task_id));
     sshScriptRuns.set(task.task_id, { controller, done, io, allowRoot });
   }
@@ -2059,7 +2094,8 @@ export async function buildServer(config: ServerConfig) {
         if (script.interactive && !agent.scriptLines)
           fail(409, "SCRIPT_AGENT_UPDATE_REQUIRED");
       }
-      if (sshScript && sshScriptRuns.size >= 32) fail(429, "SCRIPT_SSH_LIMIT");
+      if (sshScript && sshScriptRuns.size + sshScriptResults.size >= 32)
+        fail(429, "SCRIPT_SSH_LIMIT");
       if (upgrades.active(deviceId)) fail(409, "AGENT_UPGRADE_IN_PROGRESS");
       availableStorage();
       const pending = (
@@ -2900,6 +2936,8 @@ export async function buildServer(config: ServerConfig) {
     try {
       const now = Date.now();
       ++ticks;
+      for (const [id, result] of sshScriptResults)
+        persistSshScriptResult(id, result);
       terminals.tick();
       forwarding.tick();
       tcpMappings.tick();
@@ -2936,6 +2974,8 @@ export async function buildServer(config: ServerConfig) {
     clearInterval(timer);
     for (const run of sshScriptRuns.values()) run.controller.abort();
     await Promise.all([...sshScriptRuns.values()].map((run) => run.done));
+    for (const [id, result] of sshScriptResults)
+      persistSshScriptResult(id, result);
     await disks.close();
     terminals.close();
     forwarding.close();

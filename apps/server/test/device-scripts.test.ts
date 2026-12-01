@@ -477,6 +477,136 @@ test("设备操作员共用预设按钮，不能跨设备、更改脚本或使�
   }
 });
 
+test(
+  "SSH 结果持久化失败后独立重试，保留退出码、输出和审计归属",
+  { timeout: 10_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "fh-script-result-retry-"));
+    const password = "test-password13";
+    const app = await buildServer({
+      dataDir: dir,
+      deviceAccess: "ssh-only",
+      webEnabled: true,
+      webProtocol: "http",
+      adminUsername: "admin",
+      adminPassword: password,
+    });
+    const firstOutcome = Promise.withResolvers<{
+      code: number;
+      stdout: Buffer;
+      stderr: Buffer;
+    }>();
+    t.after(async () => {
+      firstOutcome.resolve({
+        code: 1,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+      });
+      await app.close();
+      rmSync(dir, { force: true, recursive: true });
+    });
+    const firstWrite = Promise.withResolvers<void>();
+    const executed: string[] = [];
+    t.mock.method(
+      SshTargets.prototype,
+      "runScript",
+      async (
+        _config: unknown,
+        script: string,
+        _timeout: number,
+        _signal: AbortSignal,
+        _allowRoot: boolean,
+        beforeSend: () => void,
+      ) => {
+        beforeSend();
+        executed.push(script);
+        return script === "printf first"
+          ? firstOutcome.promise
+          : { code: 0, stdout: Buffer.from("second"), stderr: Buffer.alloc(0) };
+      },
+    );
+    const { request, login } = scriptClient(app, password);
+    const admin = await login("admin");
+    const added = await request("POST", "/ssh-devices", admin, {
+      v: 1,
+      name: "retry target",
+      ssh: {
+        host: "127.0.0.1",
+        port: 22,
+        username: "nobody",
+        fingerprint: "SHA256:" + "A".repeat(43),
+        auth_method: "password",
+      },
+      ssh_password: "fixture-only",
+    });
+    assert.equal(added.statusCode, 200, added.body);
+    const scripts = `/devices/${added.json().device_id}/scripts`;
+    async function addScript(name: string) {
+      const row = await request("POST", scripts, admin, {
+        v: 1,
+        name,
+        script: `printf ${name}`,
+      });
+      assert.equal(row.statusCode, 200, row.body);
+      return `${scripts}/${row.json().id}/run`;
+    }
+    const first = await addScript("first");
+    const second = await addScript("second");
+    const run = (path: string) =>
+      request("POST", path, admin, { v: 1, revision: 1 }, randomUUID());
+    const submitted = await run(first);
+    assert.equal(submitted.statusCode, 200, submitted.body);
+    const firstId = submitted.json().task_id;
+    let writable = false;
+    const audit = app.store.audit.bind(app.store);
+    t.mock.method(app.store, "audit", (...args: Parameters<Store["audit"]>) => {
+      if (!writable && args[0] === "script.finished" && args[3] === firstId) {
+        firstWrite.resolve();
+        throw Error("fixture write failure");
+      }
+      audit(...args);
+    });
+    firstOutcome.resolve({
+      code: 7,
+      stdout: Buffer.from("preserved"),
+      stderr: Buffer.alloc(0),
+    });
+    await firstWrite.promise;
+    assert.equal(app.store.task(firstId).status, "RUNNING");
+    assert.equal((await run(first)).json().error, "SCRIPT_BUSY");
+    const other = await run(second);
+    assert.equal(other.statusCode, 200, other.body);
+    async function settled(task: string) {
+      const until = Date.now() + 5_000;
+      while (app.store.task(task).status === "RUNNING" && Date.now() < until)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      return app.store.task(task);
+    }
+    assert.equal((await settled(other.json().task_id)).status, "SUCCEEDED");
+    writable = true;
+    const recovered = await settled(firstId);
+    assert.equal(recovered.status, "FAILED");
+    assert.equal(JSON.parse(recovered.result_json).exit_code, 7);
+    const output = await request(
+      "GET",
+      `/tasks/${firstId}/output/stdout`,
+      admin,
+    );
+    assert.equal(output.body, "preserved");
+    const evidence = app.store.db
+      .prepare(
+        "SELECT request_context FROM audit WHERE action='script.finished' AND task_id=?",
+      )
+      .all(firstId);
+    assert.equal(evidence.length, 1);
+    assert.equal(
+      JSON.parse(String(evidence[0]!.request_context)).source,
+      "http",
+    );
+    assert.deepEqual(executed, ["printf first", "printf second"]);
+  },
+);
+
 test("配置人员按设备范围通过用户组维护按钮，运行和平台管理仍独立", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fh-script-manage-")),
     password = "test-password13";
