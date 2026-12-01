@@ -2153,5 +2153,10 @@
     "path": "invalid/tcp-mapping-unknown.json",
     "schema": "tcp-mapping-create.schema.json",
     "valid": false
+  },
+  {
+    "path": "valid/terminal-recording-export.json",
+    "schema": "terminal-recording-export.schema.json",
+    "valid": true
   }
 ]

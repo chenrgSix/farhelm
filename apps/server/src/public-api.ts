@@ -208,6 +208,7 @@ export const publicOperations: Operation[] = [
     path: "/terminal-sessions/:id/export",
     summary: "登记录制导出操作（内容通过 recording 分页获取）",
     permission: "recordings.read",
+    request: "terminal-recording-export",
     response: "revoke-response",
   },
 ];
@@ -248,6 +249,7 @@ export function openApiDocument() {
       device_id: id,
       actor_id: id,
       status: { enum: ["OPENING", "OPEN", "CLOSED", "INTERRUPTED"] },
+      last_seq: { type: "integer", minimum: 0 },
       created_at: { type: "integer" },
       ended_at: { type: ["integer", "null"] },
       audit_complete: { type: "integer" },

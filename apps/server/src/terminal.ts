@@ -574,10 +574,14 @@ export function registerTerminals(app: FastifyInstance, d: Dependencies) {
     const { row, user } = lookup(req, "recordings.read"),
       b = object(req.body);
     version(b);
-    keys(b, ["v"]);
+    keys(b, ["v", "last_seq"]);
+    const lastSeq =
+      b.last_seq === undefined
+        ? row.last_seq
+        : integer(b.last_seq, 0, row.last_seq);
     store.audit("terminal.recording_exported", user.id, row.device_id, null, {
       session_id: row.id,
-      last_seq: row.last_seq,
+      last_seq: lastSeq,
     });
     return { v: 1, ok: true };
   });

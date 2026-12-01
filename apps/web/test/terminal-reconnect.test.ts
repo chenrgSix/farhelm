@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import TerminalPanel from "../src/components/TerminalPanel.vue";
 import { api } from "../src/api/client";
+import type { TerminalSession } from "../src/api/types";
 const mocks = vi.hoisted(() => ({
   term: undefined as any,
   ws: undefined as any,
@@ -20,6 +21,7 @@ vi.mock("@xterm/xterm", () => ({
     loadAddon() {}
     open() {}
     reset() {}
+    resize() {}
     focus() {}
     dispose() {}
     onData(fn: any) {
@@ -137,4 +139,127 @@ it("preserves the existing socket while reconnecting, blocks input and restores 
   );
   expect(mocks.term.options.disableStdin).toBe(true);
   wrapper.unmount();
+});
+
+const recording: TerminalSession = {
+  id: "recorded",
+  device_id: "device",
+  actor_id: "owner",
+  status: "OPEN",
+  created_at: 1,
+  ended_at: null,
+  reason: null,
+  audit_complete: 0,
+  cols: 80,
+  rows: 24,
+  last_seq: 3,
+};
+const recordedOutput = (seq: number) => ({
+  seq,
+  at: 1,
+  kind: "output",
+  data: { data: "YQ==" },
+});
+function mountRecording(session = recording) {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const wrapper = mount(TerminalPanel, {
+    props: { deviceId: "device", deviceName: "test", recording: session },
+  });
+  const exportButton = () =>
+    wrapper.findAll("button").find((button) => button.text() === "导出记录")!;
+  return { wrapper, exportButton };
+}
+
+it("exports a complete snapshot and audits exactly its final sequence", async () => {
+  const newerSession = { ...recording, last_seq: 4 };
+  const lastPage = {
+    session: newerSession,
+    events: [recordedOutput(3), recordedOutput(4)],
+    next: 4,
+  };
+  let deliverPage!: (page: typeof lastPage) => void;
+  const remaining = new Promise<typeof lastPage>((resolve) => {
+    deliverPage = resolve;
+  });
+  const request = vi
+    .spyOn(api, "request")
+    .mockResolvedValueOnce({
+      session: newerSession,
+      events: [recordedOutput(1), recordedOutput(2)],
+      next: 2,
+    })
+    .mockReturnValueOnce(remaining)
+    .mockResolvedValueOnce({ v: 1, ok: true });
+  const { wrapper, exportButton } = mountRecording();
+  try {
+    await flushPromises();
+    expect(request).toHaveBeenLastCalledWith(
+      "/terminal-sessions/recorded/recording?after=2",
+    );
+    expect(exportButton().element.disabled).toBe(true);
+    deliverPage(lastPage);
+    await flushPromises();
+    expect(exportButton().element.disabled).toBe(false);
+
+    const createObjectURL = vi.fn((_data: Blob) => "blob:complete-recording");
+    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await exportButton().trigger("click");
+    await flushPromises();
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    expect(request).toHaveBeenLastCalledWith(
+      "/terminal-sessions/recorded/export",
+      {
+        method: "POST",
+        body: { v: 1, last_seq: 3 },
+      },
+    );
+    const blob = createObjectURL.mock.calls[0]![0];
+    const file = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+    expect(JSON.parse(file)).toEqual({
+      version: 1,
+      session: recording,
+      events: [1, 2, 3].map(recordedOutput),
+    });
+  } finally {
+    vi.useRealTimers();
+    wrapper.unmount();
+  }
+});
+
+it("keeps export disabled if a later recording page fails", async () => {
+  const request = vi
+    .spyOn(api, "request")
+    .mockResolvedValueOnce({
+      session: recording,
+      events: [recordedOutput(1)],
+      next: 1,
+    })
+    .mockRejectedValueOnce(new Error("读取下一页失败"));
+  const { wrapper, exportButton } = mountRecording({
+    ...recording,
+    last_seq: undefined,
+  });
+  try {
+    await flushPromises();
+    expect(wrapper.text()).toContain("读取下一页失败");
+    expect(exportButton().element.disabled).toBe(true);
+    await exportButton().trigger("click");
+    expect(request).toHaveBeenCalledTimes(2);
+  } finally {
+    wrapper.unmount();
+  }
 });

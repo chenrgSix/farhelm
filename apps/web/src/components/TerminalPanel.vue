@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -23,9 +23,16 @@ const sudoAllowed = ref<boolean>();
 const backend = ref<"agent" | "ssh" | undefined>(props.recording?.backend);
 const error = ref("");
 const activityWarning = ref("");
-const records = ref<
-  { seq: number; at: number; kind: string; data: Record<string, any> }[]
->([]);
+type RecordingEvent = {
+  seq: number;
+  at: number;
+  kind: string;
+  data: Record<string, any>;
+};
+const recordingSnapshot = shallowRef<{
+  session: TerminalSession & { last_seq: number };
+  events: RecordingEvent[];
+}>();
 const speed = ref(2);
 const playing = ref(false);
 const sudoErrors: Record<string, string> = {
@@ -112,13 +119,15 @@ function stopPlayback() {
   playing.value = false;
 }
 async function playback() {
+  const snapshot = recordingSnapshot.value;
+  if (!snapshot) return;
   stopPlayback();
   const run = playGeneration;
   terminal.reset();
-  terminal.resize(props.recording!.cols, props.recording!.rows);
+  terminal.resize(snapshot.session.cols, snapshot.session.rows);
   playing.value = true;
-  let previous = records.value[0]?.at ?? 0;
-  for (const event of records.value) {
+  let previous = snapshot.events[0]?.at ?? 0;
+  for (const event of snapshot.events) {
     if (run !== playGeneration || disposed) return;
     const delay =
       event.seq <= (props.recordingStartSeq ?? 0)
@@ -144,30 +153,86 @@ async function playback() {
   playing.value = false;
 }
 async function exportRecording() {
+  const snapshot = recordingSnapshot.value;
+  if (!snapshot?.events.length) return;
   try {
-    await api.request(`/terminal-sessions/${props.recording!.id}/export`, {
-      method: "POST",
-      body: { v: 1 },
-    });
+    await api.request(
+      `/terminal-sessions/${encodeURIComponent(snapshot.session.id)}/export`,
+      {
+        method: "POST",
+        body: { v: 1, last_seq: snapshot.session.last_seq },
+      },
+    );
+    if (disposed) return;
     const url = URL.createObjectURL(
-      new Blob(
-        [
-          JSON.stringify(
-            { version: 1, session: props.recording, events: records.value },
-            null,
-            2,
-          ),
-        ],
-        { type: "application/json" },
-      ),
+      new Blob([JSON.stringify({ version: 1, ...snapshot }, null, 2)], {
+        type: "application/json",
+      }),
     );
     const a = document.createElement("a");
     a.href = url;
-    a.download = `terminal-${props.recording!.id}.json`;
+    a.download = `terminal-${snapshot.session.id}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (e) {
-    error.value = e instanceof Error ? e.message : "导出记录失败";
+    if (!disposed)
+      error.value = e instanceof Error ? e.message : "导出记录失败";
+  }
+}
+async function loadRecording(selection: TerminalSession) {
+  state.value = "正在读取会话记录…";
+  try {
+    const events: RecordingEvent[] = [];
+    let session = { ...selection };
+    let lastSeq = session.last_seq;
+    let after = 0;
+    while (!disposed) {
+      const query = new URLSearchParams({ after: String(after) });
+      const page = await api.request<{
+        session: TerminalSession;
+        events: RecordingEvent[];
+        next: number;
+      }>(
+        `/terminal-sessions/${encodeURIComponent(selection.id)}/recording?${query}`,
+      );
+      if (disposed) return;
+      if (lastSeq === undefined) {
+        session = page.session;
+        lastSeq = session.last_seq;
+      }
+      if (
+        page.session.id !== selection.id ||
+        lastSeq === undefined ||
+        !Number.isSafeInteger(lastSeq) ||
+        lastSeq < 0
+      )
+        throw new Error("录制快照无效");
+      const previous = after;
+      for (const event of page.events) {
+        if (event.seq > lastSeq) break;
+        if (event.seq !== after + 1) throw new Error("录制事件不连续");
+        events.push(event);
+        after = event.seq;
+      }
+      if (after === lastSeq) {
+        recordingSnapshot.value = {
+          session: { ...session, last_seq: lastSeq },
+          events,
+        };
+        state.value = props.recordingStartSeq
+          ? "会话记录 · 已定位到命令"
+          : "会话记录";
+        await playback();
+        return;
+      }
+      if (after === previous || page.next !== after)
+        throw new Error("录制事件未完整加载");
+    }
+  } catch (e) {
+    if (!disposed) {
+      state.value = "会话记录";
+      error.value = e instanceof Error ? e.message : "读取记录失败";
+    }
   }
 }
 async function connect() {
@@ -357,38 +422,7 @@ onMounted(async () => {
     await connect();
     return;
   }
-  state.value = props.recordingStartSeq
-    ? "会话记录 · 已定位到命令"
-    : "会话记录";
-  try {
-    let after = 0;
-    while (!disposed) {
-      const response = await api.request<{
-        events: typeof records.value;
-        next: number;
-      }>(`/terminal-sessions/${props.recording.id}/recording?after=${after}`);
-      if (disposed) return;
-      records.value.push(
-        ...response.events.filter(
-          (event) =>
-            props.recording!.last_seq === undefined ||
-            event.seq <= props.recording!.last_seq,
-        ),
-      );
-      if (
-        !response.events.length ||
-        response.next === after ||
-        (props.recording.last_seq !== undefined &&
-          response.next >= props.recording.last_seq)
-      )
-        break;
-      after = response.next;
-    }
-    if (!disposed) await playback();
-  } catch (e) {
-    if (!disposed)
-      error.value = e instanceof Error ? e.message : "读取记录失败";
-  }
+  await loadRecording(props.recording);
 });
 onBeforeUnmount(() => {
   disposed = true;
@@ -438,14 +472,14 @@ onBeforeUnmount(() => {
             </select>
             <button
               class="button secondary small"
-              :disabled="!records.length"
+              :disabled="!recordingSnapshot?.events.length"
               @click="playing ? stopPlayback() : playback()"
             >
               {{ playing ? "停止回放" : "重新回放" }}
             </button>
             <button
               class="button secondary small"
-              :disabled="!records.length"
+              :disabled="!recordingSnapshot?.events.length"
               @click="exportRecording"
             >
               导出记录

@@ -205,6 +205,33 @@ test("low recording storage prevents replaying pending input on resume", async (
   assert.equal(f.requests.at(-1).type, "terminal.close");
 });
 
+test("export audit uses the supplied recording snapshot end and supports old clients", async (t) => {
+  const f = await fixture(t);
+  f.receive("terminal.output", { seq: 1, data: "YWJj" });
+  const exportRecording = (payload: { v: 1; last_seq?: number }) =>
+    f.app.inject({
+      method: "POST",
+      url: `/api/v1/terminal-sessions/${f.id}/export`,
+      payload,
+    });
+  const snapshot = assertValid("terminal-recording-export", {
+    v: 1,
+    last_seq: 1,
+  });
+  assert.equal((await exportRecording(snapshot)).statusCode, 200);
+  assert.equal((await exportRecording({ v: 1, last_seq: 3 })).statusCode, 400);
+  assert.equal((await exportRecording({ v: 1 })).statusCode, 200);
+  assert.deepEqual(
+    f.store.db
+      .prepare(
+        "SELECT detail_json FROM audit WHERE action='terminal.recording_exported' ORDER BY id",
+      )
+      .all()
+      .map((row) => JSON.parse(String(row.detail_json)).last_seq),
+    [1, 2],
+  );
+});
+
 test("resuming the original terminal does not consume new-session quota", async (t) => {
   const f = await fixture(t);
   for (let index = 1; index <= 20; index++) {
