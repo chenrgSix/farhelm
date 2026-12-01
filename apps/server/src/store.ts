@@ -526,6 +526,23 @@ export class Store {
         );
       }
     });
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('tasks') WHERE name='dispatch_state'",
+        )
+        .get()
+    ) {
+      this.db.exec(
+        readFileSync(
+          new URL(
+            "../migrations/051_task_dispatch_attempt.sql",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+    }
     this.instance = (
       this.db
         .prepare("SELECT value FROM meta WHERE key='server_instance'")

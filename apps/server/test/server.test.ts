@@ -583,6 +583,131 @@ test("Agent spawn failures finish started tasks and can replay the original even
     await s.close();
   }
 });
+test("server expires unsent commands and reconciles late receipts without redispatch", async (t) => {
+  const s = await fixture({ dataDir: join(root, "dispatch-expiry") });
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  const sockets: WebSocket[] = [];
+  try {
+    const admin = await login(s);
+    const device = await enroll(s, admin);
+    const connect = async () => {
+      const auth = await api(
+        s,
+        "POST",
+        "/api/agent/auth",
+        await device.proof("auth"),
+      );
+      assert.equal(auth.status, 200);
+      const client = websocketClient(s.url, auth.body.access_token);
+      sockets.push(client.ws);
+      await once(client.ws, "open");
+      client.send("agent.hello", { agent_version: "test" });
+      return { ...client, access: auth.body.access_token as string };
+    };
+    const submit = async (key: string, ttl_seconds: number) => {
+      const response = await api(
+        s,
+        "POST",
+        "/api/v1/commands",
+        {
+          v: 1,
+          device_id: device.device_id,
+          argv: ["true"],
+          cwd: "/tmp",
+          timeout_ms: 100,
+          max_output_bytes: 128,
+          ttl_seconds,
+        },
+        admin,
+        { "idempotency-key": key },
+      );
+      assert.equal(response.status, 200);
+      return response.body.task_id as string;
+    };
+
+    const first = await connect();
+    const inFlight = await submit("was-dispatched", 1);
+    const assignment = await first.wait(
+      "task.assign",
+      (body) => body.task_id === inFlight,
+    );
+    assert.equal(s.store.task(inFlight).status, "SENT");
+    assert.equal(s.store.task(inFlight).dispatch_state, "attempted");
+    const disconnected = once(first.ws, "close");
+    first.ws.close();
+    await disconnected;
+    const unsent = await submit("never-dispatched", 1);
+    assert.equal(s.store.task(unsent).status, "QUEUED");
+    const fresh = await submit("still-valid", 60);
+
+    offset = 2_000;
+    const second = await connect();
+    await second.wait("task.assign", (body) => body.task_id === fresh);
+    assert.equal(s.store.task(unsent).status, "EXPIRED");
+    assert.equal(
+      JSON.parse(s.store.task(unsent).result_json).cleanup,
+      "not_started",
+    );
+    assert.equal(s.store.task(inFlight).status, "UNKNOWN");
+    assert.equal(
+      JSON.parse(s.store.task(inFlight).result_json).reason,
+      "TASK_DISPATCH_UNCONFIRMED",
+    );
+    assert.equal(
+      second.messages.some(({ type }) => type === "task.assign"),
+      false,
+    );
+
+    const receipt = async (seq: number, kind: string, payload: unknown) => {
+      const event_id = randomUUID();
+      second.send("task.event", {
+        event_id,
+        task_id: inFlight,
+        seq,
+        kind,
+        at: Date.now(),
+        payload,
+      });
+      await second.wait("event.ack", (body) => body.event_id === event_id);
+    };
+    await receipt(1, "accepted", {});
+    await receipt(2, "started", {});
+    assert.equal(s.store.task(inFlight).status, "UNKNOWN");
+    const output = Buffer.from("durable stdout");
+    const artifacts = await Promise.all(
+      [output, Buffer.alloc(0)].map(async (data) => {
+        const sha256 = hash(data);
+        const uploaded = await httpsPut(
+          s,
+          `/api/agent/tasks/${inFlight}/artifacts/${sha256}`,
+          data,
+          second.access,
+        );
+        assert.equal(uploaded.status, 200);
+        return { sha256, size: data.length };
+      }),
+    );
+    await receipt(3, "finished", {
+      status: "SUCCEEDED",
+      exit_code: 0,
+      reason: null,
+      audit_complete: true,
+      started_at: assignment.created_at,
+      finished_at: assignment.created_at + 1,
+      cleanup: "process_group",
+      stdout: artifacts[0],
+      stderr: artifacts[1],
+    });
+    assert.equal(s.store.task(inFlight).status, "SUCCEEDED");
+    assert.equal(s.store.task(inFlight).dispatch_state, "attempted");
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await s.close();
+  }
+});
+
 test("strict bounds, authentication, short token expiry and contiguous events", async () => {
   const s = await fixture({
     dataDir: join(root, "bounds"),

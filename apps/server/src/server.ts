@@ -630,6 +630,48 @@ export async function buildServer(config: ServerConfig) {
     c.socket.send(msg);
     return true;
   }
+  const dispatchUnconfirmed = "TASK_DISPATCH_UNCONFIRMED";
+  function finishUndeliveredTask(
+    row: {
+      id: string;
+      actor_id: string;
+      device_id: string;
+      script_id: string | null;
+      dispatch_state: string;
+    },
+    reason: string,
+  ) {
+    const attempted = row.dispatch_state === "attempted";
+    const result = {
+      status: attempted ? "UNKNOWN" : "EXPIRED",
+      reason: attempted ? dispatchUnconfirmed : reason,
+      exit_code: null,
+      started_at: null,
+      finished_at: Date.now(),
+      audit_complete: !attempted,
+      cleanup: attempted ? "unconfirmed" : "not_started",
+      stdout: null,
+      stderr: null,
+    };
+    store.transaction(() => {
+      db.prepare(
+        "UPDATE tasks SET status=?,result_json=?,updated_at=?,dispatch_state=? WHERE id=?",
+      ).run(
+        result.status,
+        canonical(result),
+        result.finished_at,
+        attempted ? "expired_unconfirmed" : "pending",
+        row.id,
+      );
+      store.audit(
+        row.script_id ? "script.finished" : "task.dispatch_expired",
+        row.actor_id,
+        row.device_id,
+        row.id,
+        { payload: result },
+      );
+    });
+  }
   function dispatch(id: string, all = false) {
     const c = connections.get(id);
     if (!c?.ready || !live(c) || !networkRoutes.allowed(id)) return;
@@ -654,19 +696,28 @@ export async function buildServer(config: ServerConfig) {
           if (!timeoutSupported) fail(409, "SCRIPT_AGENT_TIMEOUT_UNSUPPORTED");
           if (task.interactive && !c.scriptLines)
             fail(409, "SCRIPT_AGENT_UPDATE_REQUIRED");
-          if (Date.now() >= task.expires_at)
-            fail(409, "TTL_EXPIRED_BEFORE_START");
         } catch (error) {
           if (!(error instanceof ApiError)) throw error;
-          finishScript(row.id, "EXPIRED", error.code, null, null);
+          finishUndeliveredTask(row, error.code);
           continue;
         }
       }
-      if (
+      const waiting = row.status === "QUEUED" || row.status === "SENT";
+      const assign =
         (all || row.status === "QUEUED" || row.status === "SENT") &&
         (!task.interactive || c.scriptLines) &&
-        timeoutSupported
-      ) {
+        timeoutSupported;
+      let withinDeadline = Date.now() < task.expires_at;
+      if (withinDeadline && assign && row.dispatch_state === "pending") {
+        // Persist possible delivery before handing an assignment to the socket.
+        db.prepare(
+          "UPDATE tasks SET dispatch_state='attempted' WHERE id=?",
+        ).run(row.id);
+        withinDeadline = Date.now() < task.expires_at;
+      }
+      if (!withinDeadline) {
+        if (waiting) finishUndeliveredTask(row, "TTL_EXPIRED_BEFORE_START");
+      } else if (assign) {
         if (send(c, "task.assign", task) && row.status === "QUEUED")
           db.prepare(
             "UPDATE tasks SET status='SENT',updated_at=? WHERE id=? AND status='QUEUED'",
@@ -2044,7 +2095,7 @@ export async function buildServer(config: ServerConfig) {
       )
         fail(400, "TASK_FRAME_TOO_LARGE");
       db.prepare(
-        "INSERT INTO tasks(id,device_id,actor_id,task_json,payload_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO tasks(id,device_id,actor_id,task_json,payload_hash,status,created_at,updated_at,dispatch_state) VALUES(?,?,?,?,?,?,?,?,'pending')",
       ).run(
         task.task_id,
         deviceId,
@@ -2217,7 +2268,11 @@ export async function buildServer(config: ServerConfig) {
         if (previous.size !== data.length) fail(409, "ARTIFACT_CONFLICT");
         return { v: 1, sha256: sha, size: data.length };
       }
-      if (TERMINAL.has(row.status)) fail(409, "TASK_TERMINAL");
+      if (
+        TERMINAL.has(row.status) &&
+        row.dispatch_state !== "expired_unconfirmed"
+      )
+        fail(409, "TASK_TERMINAL");
       const task = JSON.parse(row.task_json) as Task;
       const total = db
         .prepare(
@@ -2358,25 +2413,30 @@ export async function buildServer(config: ServerConfig) {
           fail(409, "EVENT_ID_CONFLICT");
         return event;
       }
-      if (TERMINAL.has(row.status)) fail(409, "TASK_TERMINAL");
+      const awaitingResult = row.dispatch_state === "expired_unconfirmed";
+      if (TERMINAL.has(row.status) && !awaitingResult)
+        fail(409, "TASK_TERMINAL");
       if (event.seq !== row.last_seq + 1) fail(409, "EVENT_GAP");
+      const previousStatus = awaitingResult
+        ? (["SENT", "ACCEPTED", "RUNNING"] as const)[row.last_seq]
+        : row.status;
       if (
         event.kind === "accepted" &&
-        (event.seq !== 1 || !["QUEUED", "SENT"].includes(row.status))
+        (event.seq !== 1 || !["QUEUED", "SENT"].includes(previousStatus))
       )
         fail(409, "INVALID_TRANSITION");
-      if (event.kind === "started" && row.status !== "ACCEPTED")
+      if (event.kind === "started" && previousStatus !== "ACCEPTED")
         fail(409, "INVALID_TRANSITION");
       if (
         event.kind === "finished" &&
-        !["ACCEPTED", "RUNNING"].includes(row.status)
+        !["ACCEPTED", "RUNNING"].includes(previousStatus)
       )
         fail(409, "INVALID_TRANSITION");
       let resultPayload = event.payload;
       if (event.kind === "finished") {
         const p = event.payload;
         const task = JSON.parse(row.task_json) as Task;
-        if (row.status === "RUNNING" && p.cleanup === "not_started") {
+        if (previousStatus === "RUNNING" && p.cleanup === "not_started") {
           // The Agent persists the start attempt before spawning the process.
           if (
             p.status !== "FAILED" ||
@@ -2391,7 +2451,7 @@ export async function buildServer(config: ServerConfig) {
           // Keep the original event for replay and report no process start.
           resultPayload = { ...p, started_at: null };
         }
-        if (row.status === "ACCEPTED" && p.started_at !== null)
+        if (previousStatus === "ACCEPTED" && p.started_at !== null)
           fail(409, "START_TIME_WITHOUT_EVENT");
         if (p.status === "SUCCEEDED" && !p.audit_complete)
           fail(409, "SUCCESS_AUDIT_INCOMPLETE");
@@ -2400,9 +2460,9 @@ export async function buildServer(config: ServerConfig) {
           p.cleanup === "unconfirmed"
         )
           fail(409, "CLEANUP_UNCONFIRMED_REQUIRES_UNKNOWN");
-        if (p.status === "SUCCEEDED" && row.status !== "RUNNING")
+        if (p.status === "SUCCEEDED" && previousStatus !== "RUNNING")
           fail(409, "SUCCESS_WITHOUT_START");
-        if (p.status === "EXPIRED" && row.status === "RUNNING")
+        if (p.status === "EXPIRED" && previousStatus === "RUNNING")
           fail(409, "EXPIRED_AFTER_START");
         let bytes = 0;
         for (const stream of ["stdout", "stderr"]) {
@@ -2428,12 +2488,14 @@ export async function buildServer(config: ServerConfig) {
         }
         if (bytes > task.max_output_bytes) fail(413, "TASK_OUTPUT_LIMIT");
       }
-      const status =
-        event.kind === "accepted"
-          ? "ACCEPTED"
-          : event.kind === "started"
-            ? "RUNNING"
-            : (event.payload.status as string);
+      const finished = event.kind === "finished";
+      const status = finished
+        ? (event.payload.status as string)
+        : awaitingResult
+          ? "UNKNOWN"
+          : event.kind === "accepted"
+            ? "ACCEPTED"
+            : "RUNNING";
       db.prepare(
         "INSERT INTO events(event_id,device_id,task_id,seq,kind,event_json,created_at) VALUES(?,?,?,?,?,?,?)",
       ).run(
@@ -2446,12 +2508,17 @@ export async function buildServer(config: ServerConfig) {
         Date.now(),
       );
       db.prepare(
-        "UPDATE tasks SET status=?,last_seq=?,result_json=?,updated_at=? WHERE id=?",
+        "UPDATE tasks SET status=?,last_seq=?,result_json=?,updated_at=?,dispatch_state=? WHERE id=?",
       ).run(
         status,
         event.seq,
-        event.kind === "finished" ? canonical(resultPayload) : null,
+        finished
+          ? canonical(resultPayload)
+          : awaitingResult
+            ? row.result_json
+            : null,
         Date.now(),
+        finished ? "attempted" : row.dispatch_state,
         event.task_id,
       );
       store.audit("task." + event.kind, row.actor_id, deviceId, event.task_id, {
