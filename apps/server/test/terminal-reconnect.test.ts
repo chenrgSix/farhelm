@@ -37,6 +37,7 @@ async function fixture(t: any, resumable = true) {
     resumeId: resumable ? randomUUID() : undefined,
     now: Date.now(),
     send: true,
+    storageAvailable: true,
   };
   t.mock.method(Date, "now", () => state.now);
   const requests: any[] = [],
@@ -50,7 +51,9 @@ async function fixture(t: any, resumable = true) {
     credentialUser: () => (state.allowed ? user : undefined),
     requireScope: () => {},
     inScope: () => true,
-    availableStorage: () => {},
+    availableStorage: () => {
+      if (!state.storageAvailable) throw Error("recording storage low");
+    },
     connections: {
       kind: () => "agent",
       hasSsh: () => false,
@@ -171,6 +174,35 @@ test("resume preserves recording, reconciles input acknowledgements and discards
     ["terminal.reconnecting", "terminal.resumed"],
   );
   assert.equal(JSON.parse(String(audit[1].detail_json)).disconnected_ms, 22000);
+});
+
+for (const resumable of [false, true]) {
+  test(`low recording storage stops ${resumable ? "resumable" : "legacy"} terminal input`, async (t) => {
+    const f = await fixture(t, resumable);
+    f.state.storageAvailable = false;
+    f.input("discarded\n");
+    assert.equal(f.closed(), "TERMINAL_INPUT_OR_STORAGE_FAILURE");
+    assert.equal(
+      f.requests.some((entry) => entry.type === "terminal.input"),
+      false,
+    );
+    assert.equal(f.requests.at(-1).type, "terminal.close");
+  });
+}
+
+test("low recording storage prevents replaying pending input on resume", async (t) => {
+  const f = await fixture(t);
+  f.input("pending\n");
+  f.disconnect();
+  f.reconnect();
+  f.state.storageAvailable = false;
+  f.receive("terminal.resumed", { input_seq: 0 });
+  assert.equal(f.closed(), "TERMINAL_RECORDING_FAILURE");
+  assert.equal(
+    f.requests.filter((entry) => entry.type === "terminal.input").length,
+    1,
+  );
+  assert.equal(f.requests.at(-1).type, "terminal.close");
 });
 
 test("resuming the original terminal does not consume new-session quota", async (t) => {

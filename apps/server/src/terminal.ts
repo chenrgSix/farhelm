@@ -591,6 +591,8 @@ export function registerTerminals(app: FastifyInstance, d: Dependencies) {
       bytes(b.data);
       // Keystrokes typed while reconnecting are discarded, not deferred commands.
       if (s.reconnectUntil) return;
+      // Check the recording reserve before forwarding without storing raw input.
+      d.availableStorage();
       if (s.resumeId) {
         if (
           s.pendingInput.reduce(
@@ -784,6 +786,7 @@ export function registerTerminals(app: FastifyInstance, d: Dependencies) {
         s.inputAck = ack;
         s.pendingInput = s.pendingInput.filter((frame) => frame.seq > ack);
         const disconnectedMs = Date.now() - s.reconnectStarted!;
+        d.availableStorage();
         store.transaction(() =>
           store.audit("terminal.resumed", s.actorId, s.deviceId, null, {
             session_id: s.id,
